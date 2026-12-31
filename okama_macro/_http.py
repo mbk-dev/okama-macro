@@ -5,8 +5,8 @@ agencies reject the default python-requests UA), an optional outbound proxy
 taken from the ``PROXY_*`` environment variables, and linear-back-off retries
 on transient failures: upstream 5xx responses *and* transport errors (timeouts,
 dropped connections), which a WAF in front of an agency's API produces just as
-readily as a 5xx. 4xx responses fail fast — they are the caller's mistake, and
-repeating them cannot help. On failure it raises ``RuntimeError`` with the
+readily as a 5xx. 4xx responses fail fast unless a source identifies a specific
+transient response. On failure it raises ``RuntimeError`` with the
 ``redact`` strings masked so API keys never leak into logs.
 ``legacy_tls_session()`` (Task 3) serves endpoints that need OpenSSL legacy
 server renegotiation.
@@ -16,6 +16,7 @@ import logging
 import os
 import ssl
 import time
+from collections.abc import Callable
 
 import requests
 import urllib3
@@ -84,7 +85,9 @@ def get(url: str,
         use_proxy: bool = False,
         redact: tuple[str, ...] = (),
         label: str = 'request',
-        session: requests.Session | None = None) -> requests.Response:
+        session: requests.Session | None = None,
+        retry_response: Callable[[requests.Response], bool] | None = None,
+        ) -> requests.Response:
     """GET ``url`` with UA/proxy defaults, retrying transient upstream failures.
 
     Caller-supplied ``headers`` are merged over the defaults, so an explicit
@@ -92,7 +95,8 @@ def get(url: str,
     ``legacy_tls_session()``) sends every attempt through its adapters and
     proxies instead of the module-level ``requests.get``.
 
-    Retried: 5xx responses and the transport errors in
+    An optional source-specific retry uses the same attempt budget as 5xx
+    responses and the transport errors in
     ``TRANSIENT_TRANSPORT_ERRORS``. Every attempt is capped by ``timeout``, so
     the call is bounded by ``max_attempts * timeout`` plus the back-off sleeps —
     size those two for the payload, because a hung upstream now costs the whole
@@ -110,7 +114,9 @@ def get(url: str,
         except requests.RequestException as error:
             resp = getattr(error, 'response', None)
             if resp is not None:
-                transient = resp.status_code >= 500
+                transient = resp.status_code >= 500 or (
+                    retry_response is not None and retry_response(resp)
+                )
                 reason = f'HTTP {resp.status_code}'
             else:
                 transient = isinstance(error, TRANSIENT_TRANSPORT_ERRORS)
