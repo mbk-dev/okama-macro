@@ -1,6 +1,8 @@
 """Tests for the MOSPI (India) CPI data source client
 (okama_macro/sources/mospi.py)."""
 
+import calendar
+
 import pandas as pd
 import pytest
 import requests
@@ -25,8 +27,7 @@ class FakeSession:
 
     ``getCPIIndex`` (base 2012) returns queued ``index_pages`` in order until an
     empty page. ``getCPIData`` (base 2024) returns the rows registered in
-    ``data_by_month`` keyed by ``(year, month_code)`` — an unregistered month
-    yields an empty ``data`` list (the "not yet published" signal).
+    ``data_by_month`` for the requested years and months, newest first.
     """
 
     def __init__(self, index_pages=None, data_by_month=None):
@@ -34,12 +35,26 @@ class FakeSession:
         self._data_by_month = data_by_month or {}
         self.calls: list[tuple[str, dict]] = []
 
-    def get(self, url, params=None, timeout=None, **kwargs):
+    def get(
+        self, url: str, params: dict | None = None,
+        timeout: int | None = None, **kwargs: object,
+    ) -> FakeResponse:
         params = params or {}
         self.calls.append((url, params))
         if url.endswith('getCPIData'):
-            key = (int(params['year']), int(params['month_code']))
-            return FakeResponse({'data': self._data_by_month.get(key, [])})
+            months = sorted(self._data_by_month.items(), reverse=True)
+            rows = [
+                {**row, 'year': str(year), 'month': calendar.month_name[month]}
+                for (year, month), group in months
+                if str(year) in params['year'].split(',')
+                and str(month) in params['month_code'].split(',')
+                for row in group
+            ]
+            return FakeResponse({
+                'data': rows, 'statusCode': True, 'msg': 'Data fetched successfully',
+                'meta_data': {'page': 1, 'totalPages': 1, 'recordPerPage': 100,
+                              'totalRecords': len(rows)},
+            })
         payload = self._index_pages.pop(0) if self._index_pages else {'data': []}
         return FakeResponse(payload)
 
@@ -144,16 +159,22 @@ def test_splice_returns_old_when_new_is_empty():
 
 
 # ---------------------------------------------------------------------------
-# _fetch_base_2024 — getCPIData month walk
+# _fetch_base_2024 — filtered getCPIData history
 # ---------------------------------------------------------------------------
 
-def test_fetch_base_2024_walks_months_from_start_and_stops_at_gap():
+@pytest.fixture(autouse=True)
+def _fixed_release_month(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a known publication window for the live feed and staleness checks."""
+    monkeypatch.setattr(pd.Timestamp, 'today', lambda: pd.Timestamp('2026-12-31'))
+
+
+def test_fetch_base_2024_batches_general_indices_from_anchor() -> None:
     start = pd.Timestamp('2025-12-01')
     data = {
+        (2025, 11): [_row2024(index='104.01')],  # before the splice
         (2025, 12): [_row2024(index='104.10')],
         (2026, 1): [_row2024(index='104.45')],
         (2026, 2): [_row2024(index='104.57')],
-        # 2026-03 unregistered -> empty -> walk stops here
     }
     session = FakeSession(data_by_month=data)
 
@@ -167,17 +188,23 @@ def test_fetch_base_2024_walks_months_from_start_and_stops_at_gap():
     url, p = session.calls[0]
     assert url.endswith('getCPIData')
     assert p['base_year'] == '2024'
-    assert p['series_code'] == 'Current'
+    assert p['series'] == 'Current'
+    assert p['division_code'] == '0'
     assert p['state_code'] == '1'       # All India (renumbered from 99)
     assert p['sector_code'] == '3'      # Combined
-    assert p['year'] == '2025' and p['month_code'] == '12'
+    assert p['year'] == '2025,2026'
+    assert p['month_code'] == '1,2,3,4,5,6,7,8,9,10,11,12'
+    assert len(session.calls) == 1
 
 
-def test_fetch_base_2024_keeps_only_general_division():
+def test_fetch_base_2024_keeps_only_general_division() -> None:
     start = pd.Timestamp('2026-01-01')
     data = {
         (2026, 1): [
             _row2024(division='Food and beverages', group=None, index='106.9'),
+            {**_row2024(), 'sector': 'Rural'},
+            {**_row2024(), 'state': 'Delhi'},
+            {**_row2024(), 'series': 'Back'},
             _row2024(division='CPI (General)', group=None, index='104.45'),
             _row2024(division='CPI (General)', group='Food', index='999.0'),
         ],
@@ -191,7 +218,7 @@ def test_fetch_base_2024_keeps_only_general_division():
 
 
 # ---------------------------------------------------------------------------
-# get_general_cpi — orchestration (2012 pages + 2024 walk + splice)
+# get_general_cpi — orchestration (2012 pages + 2024 history + splice)
 # ---------------------------------------------------------------------------
 
 def _recent_months(n):
@@ -251,7 +278,9 @@ class FlakySession(FakeSession):
         return super().get(url, params=params, timeout=timeout, **kwargs)
 
 
-def test_fetch_base_2024_retries_a_read_timeout(monkeypatch):
+def test_fetch_base_2024_retries_a_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A single stalled MOSPI response must not fail the whole INR.INFL update."""
     monkeypatch.setattr(mospi._http.time, 'sleep', lambda *a: None)
     data = {(2026, 1): [_row2024(index='101.0')]}
@@ -260,7 +289,8 @@ def test_fetch_base_2024_retries_a_read_timeout(monkeypatch):
     s = mospi._fetch_base_2024(session, start=pd.Timestamp('2026-01-01'))
 
     assert s.tolist() == [101.0]
-    assert [params['month_code'] for _, params in session.calls[:2]] == ['1', '1']
+    assert len(session.calls) == 2
+    assert session.calls[0] == session.calls[1]
 
 
 def test_fetch_base_2012_retries_a_read_timeout(monkeypatch):
@@ -295,3 +325,135 @@ def test_mospi_requests_ask_for_the_env_proxy(monkeypatch):
     mospi._get(object(), mospi.CPI_DATA_URL, {})
 
     assert seen['use_proxy'] is True
+
+
+@pytest.mark.parametrize('months', [
+    {},
+    {(2026, 1): [_row2024()]},  # missing anchor
+    {(2025, 12): [_row2024()], (2026, 2): [_row2024()]},  # gap
+    {(2025, 12): [_row2024(), _row2024()]},  # duplicate
+    {(2025, 12): [_row2024(index='0')]},
+    {(2025, 12): [_row2024(index='NaN')]},
+])
+def test_live_cpi_rejects_unusable_history(months: dict) -> None:
+    with pytest.raises(RuntimeError, match='MOSPI'):
+        mospi._fetch_base_2024(FakeSession(data_by_month=months),
+                               start=pd.Timestamp('2025-12-01'))
+
+
+def test_live_cpi_rejects_a_truncated_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = FakeSession(data_by_month={(2025, 12): [_row2024()]})
+    get = session.get
+
+    def truncated(*args: object, **kwargs: object) -> FakeResponse:
+        response = get(*args, **kwargs)
+        response.json()['meta_data']['totalRecords'] = 2
+        return response
+
+    monkeypatch.setattr(session, 'get', truncated)
+    with pytest.raises(RuntimeError, match='MOSPI'):
+        mospi._fetch_base_2024(session, start=pd.Timestamp('2025-12-01'))
+
+
+_GATEWAY_ERROR = (
+    b'<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n'
+    b'<center><h1>400 Bad Request</h1></center>\r\n'
+    b'<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n'
+)
+
+
+def _bad_request(body: bytes, content_type: str = 'text/html') -> requests.Response:
+    response = requests.Response()
+    response.status_code = 400
+    response.headers['Content-Type'] = content_type
+    response._content = body
+    return response
+
+
+def test_live_cpi_recovers_from_html_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mospi._http.time, 'sleep', lambda _: None)
+    session = FakeSession(data_by_month={(2025, 12): [_row2024(index='104.10')]})
+    get = session.get
+    requests_made = []
+
+    def flaky(url: str, **kwargs: object) -> requests.Response | FakeResponse:
+        requests_made.append((url, kwargs['params']))
+        if len(requests_made) <= 2:
+            return _bad_request(_GATEWAY_ERROR)
+        return get(url, **kwargs)
+
+    monkeypatch.setattr(session, 'get', flaky)
+    series = mospi._fetch_base_2024(session, start=pd.Timestamp('2025-12-01'))
+    assert series.tolist() == [104.10]
+    assert len(requests_made) == 3
+    assert requests_made[0] == requests_made[1] == requests_made[2]
+
+
+@pytest.mark.parametrize(('url', 'body', 'kind', 'attempts'), [
+    (mospi.CPI_DATA_URL, _GATEWAY_ERROR, 'text/html', 3),
+    (mospi.CPI_DATA_URL, b'{"error":"Invalid limit"}', 'application/json', 1),
+    (mospi.CPI_DATA_URL, b'<html>Invalid query</html>', 'text/html', 1),
+    (mospi.CPI_INDEX_URL, _GATEWAY_ERROR, 'text/html', 1),
+])
+def test_mospi_keeps_bounded_400_policy(
+    monkeypatch: pytest.MonkeyPatch, url: str, body: bytes, kind: str, attempts: int,
+) -> None:
+    monkeypatch.setattr(mospi._http.time, 'sleep', lambda _: None)
+    session = FakeSession()
+    calls = []
+
+    def failing(endpoint: str, **kwargs: object) -> requests.Response:
+        calls.append(endpoint)
+        return _bad_request(body, kind)
+
+    monkeypatch.setattr(session, 'get', failing)
+    with pytest.raises(RuntimeError, match='400'):
+        mospi._get(session, url, {})
+    assert calls == [url] * attempts
+
+
+@pytest.mark.parametrize('published', [False, True])
+def test_cpi_rollover_does_not_require_a_published_january(
+    monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    """The ninth year may have no levels yet when the December index is current."""
+    monkeypatch.setattr(pd.Timestamp, 'today', lambda: pd.Timestamp('2033-02-01'))
+    end = '2033-01-01' if published else '2032-12-01'
+    expected = pd.date_range('2025-12-01', end, freq='MS')
+    data = {(date.year, date.month): [_row2024()] for date in expected}
+    session = FakeSession(data_by_month=data)
+
+    series = mospi._fetch_base_2024(session, start=pd.Timestamp('2025-12-01'))
+
+    assert series.index.equals(expected)
+    assert len(session.calls) == 2
+    requested = [params['year'].split(',') for _, params in session.calls]
+    assert all(len(batch) <= 8 for batch in requested)
+    assert sorted(year for batch in requested for year in batch) == [
+        '2025', '2026', '2027', '2028', '2029', '2030', '2031', '2032', '2033',
+    ]
+
+
+def test_get_general_cpi_rejects_empty_feeds() -> None:
+    with pytest.raises(RuntimeError, match='MOSPI'):
+        mospi.get_general_cpi(session=FakeSession())
+
+
+def test_live_cpi_mixed_failures_share_one_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mospi._http.time, 'sleep', lambda _: None)
+    session = FakeSession()
+    unavailable = requests.Response()
+    unavailable.status_code = 503
+    errors = iter([requests.ReadTimeout(), _bad_request(_GATEWAY_ERROR), unavailable])
+
+    def failing(url: str, **kwargs: object) -> requests.Response:
+        failure = next(errors)
+        if isinstance(failure, requests.ReadTimeout):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(session, 'get', failing)
+    with pytest.raises(RuntimeError, match='503'):
+        mospi._get(session, mospi.CPI_DATA_URL, {})

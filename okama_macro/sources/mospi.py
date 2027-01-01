@@ -14,8 +14,8 @@ to base 2024 and moved the live feed to a new endpoint with a new hierarchy:
 * **base 2024** — ``getCPIData``: the live series from 2026-01 onward, with
   renumbered codes (All-India is ``state_code=1``) and a division hierarchy
   (the headline index is ``division="CPI (General)"`` with ``group=None``,
-  not ``group_code=0``). Queried one month at a time via ``year`` +
-  ``month_code``; a month that returns no data is simply not published yet.
+  filtered by ``division_code=0``). Request several years together, then
+  check that the monthly history is continuous from the splice month.
 
 We keep base 2012 for months through its frozen tail (the anchor, 2025-12,
 which base 2024 also carries) and splice the rescaled base-2024 series on top
@@ -39,8 +39,10 @@ are set and the host is not listed in ``no_proxy``, else direct (e.g. tests).
 """
 
 import logging
+import math
 
 import pandas as pd
+import requests
 
 from okama_macro import _http
 
@@ -50,8 +52,8 @@ CPI_INDEX_URL = 'https://api.mospi.gov.in/api/cpi/getCPIIndex'  # base 2012 (fro
 CPI_DATA_URL = 'https://api.mospi.gov.in/api/cpi/getCPIData'    # base 2024 (live)
 API_TIMEOUT = 60  # seconds
 _PAGE_SIZE = 200
-# getCPIData caps limit at 100 and returns only the latest month unless
-# constrained; we query one month at a time so a small page suffices.
+# A filtered year contains at most 12 headline records. Keep each request
+# within one page even for long histories.
 _DATA_PAGE_SIZE = 100
 # The India CPI publishes monthly with a ~1.5-month lag. A last month older
 # than this many days means the feed stalled (e.g. base 2024 stopped and the
@@ -75,23 +77,36 @@ _GENERAL_PARAMS_2012 = {
 # General All-India Combined index on the live 2024 base.
 _GENERAL_PARAMS_2024 = {
     'base_year': '2024',
-    'series_code': 'Current',
+    'series': 'Current',
+    'division_code': '0',  # CPI (General)
+    'month_code': ','.join(str(month) for month in range(1, 13)),
     'state_code': '1',    # All India (base-2024 renumbering)
     'sector_code': '3',   # Combined
-    'Format': 'JSON',
     'limit': str(_DATA_PAGE_SIZE),
     'page': '1',
 }
 
 
-def _get(session, url: str, params: dict):
-    """One MOSPI request through the shared retry policy.
+def _gateway_error(response: requests.Response) -> bool:
+    """An unchanged live CPI request can succeed after this nginx reply."""
+    media_type = response.headers.get('Content-Type', '').partition(';')[0]
+    return (
+        response.status_code == 400
+        and media_type.strip().lower() == 'text/html'
+        and b'<h1>400 Bad Request</h1>' in response.content
+        and b'<center>nginx</center>' in response.content
+    )
 
-    MOSPI intermittently stalls a single response past ``API_TIMEOUT``; a bare
-    ``session.get`` turned that one stall into a failed nightly INR.INFL update.
-    """
-    return _http.get(url, params=params, timeout=API_TIMEOUT, session=session,
-                     use_proxy=True, label='MOSPI CPI request')
+
+def _get(
+    session: requests.Session, url: str, params: dict[str, str],
+) -> requests.Response:
+    """Preserve the shared timeout, proxy and bounded retry policy."""
+    return _http.get(
+        url, params=params, timeout=API_TIMEOUT, session=session,
+        use_proxy=True, label='MOSPI CPI request',
+        retry_response=_gateway_error if url == CPI_DATA_URL else None,
+    )
 
 
 def _fetch_base_2012(session) -> pd.Series:
@@ -118,33 +133,39 @@ def _fetch_base_2012(session) -> pd.Series:
     return s.sort_index()
 
 
-def _fetch_base_2024(session, start: pd.Timestamp) -> pd.Series:
-    """The live base-2024 General index, walked month-by-month from ``start``.
-
-    Requests one month at a time (``year`` + ``month_code``) and stops at the
-    first month the API has not published yet. The headline index is the
-    ``division="CPI (General)"`` row with ``group=None``.
-    """
-    horizon = pd.Timestamp.today().normalize() + pd.DateOffset(months=1)
-    dates: list[pd.Timestamp] = []
-    values: list[float] = []
-    cur = start
-    while cur <= horizon:
-        params = {**_GENERAL_PARAMS_2024,
-                  'year': str(cur.year), 'month_code': str(cur.month)}
-        response = _get(session, CPI_DATA_URL, params)
-        data = response.json().get('data') or []
-        row = next((r for r in data
-                    if r.get('division') == 'CPI (General)' and r.get('group') is None),
-                   None)
-        if row is None:
-            break
-        dates.append(cur)
-        values.append(float(row['index']))
-        cur = cur + pd.DateOffset(months=1)
-    if not dates:
-        return pd.Series(dtype='float64')
-    return pd.Series(values, index=pd.DatetimeIndex(dates), dtype='float64')
+def _fetch_base_2024(session: requests.Session, start: pd.Timestamp) -> pd.Series:
+    """Read every published headline level from the splice month onward."""
+    last_month = pd.Timestamp.today().replace(day=1) - pd.DateOffset(months=1)
+    years = range(start.year, last_month.year + 1)
+    batch = _DATA_PAGE_SIZE // 12
+    levels: list[tuple[pd.Timestamp, float]] = []
+    # Keep the newest year with previous years while January is unpublished.
+    for end in range(len(years), 0, -batch):
+        window = years[max(0, end - batch):end]
+        params = {**_GENERAL_PARAMS_2024, 'year': ','.join(map(str, window))}
+        page = _get(session, CPI_DATA_URL, params).json()
+        rows = page.get('data') or []
+        meta = page.get('meta_data') or {}
+        if (page.get('statusCode') is not True or not rows
+                or meta.get('page') != 1 or meta.get('totalPages') != 1
+                or meta.get('totalRecords') != len(rows)):
+            raise RuntimeError('MOSPI returned an incomplete CPI page')
+        for row in rows:
+            if (row['base_year'] != '2024' or row['series'] != 'Current'
+                    or row['state'] != 'All India' or row['sector'] != 'Combined'
+                    or row['division'] != 'CPI (General)' or row['group'] is not None):
+                continue
+            date = pd.to_datetime(f"{row['year']}-{row['month']}", format='%Y-%B')
+            if date >= start:
+                levels.append((date, float(row['index'])))
+    if not levels or any(not math.isfinite(v) or v <= 0 for _, v in levels):
+        raise RuntimeError('MOSPI returned missing or invalid CPI levels')
+    levels.sort()
+    dates = pd.DatetimeIndex([date for date, _ in levels])
+    expected = pd.date_range(start, dates[-1], freq='MS')
+    if dates[-1] > last_month or not dates.equals(expected):
+        raise RuntimeError('MOSPI CPI months are missing, duplicated or out of range')
+    return pd.Series([value for _, value in levels], index=dates, dtype='float64')
 
 
 def _splice(old: pd.Series, new: pd.Series) -> pd.Series:
@@ -169,13 +190,13 @@ def _splice(old: pd.Series, new: pd.Series) -> pd.Series:
     return combined.sort_index()
 
 
-def get_general_cpi(session=None) -> pd.Series:
+def get_general_cpi(session: requests.Session | None = None) -> pd.Series:
     """Return the India General CPI (Combined) index level as a monthly Series.
 
     The index is a first-of-month ``DatetimeIndex`` named ``date`` sorted
     ascending, with the CPI level as float, spliced across the base-2012 and
-    base-2024 feeds (see the module docstring). Returns an empty Series when
-    neither feed has data.
+    base-2024 feeds (see the module docstring). An empty or incomplete live
+    history or a stale latest observation raises ``RuntimeError``.
     """
     if session is None:
         session = _http.legacy_tls_session()
@@ -184,8 +205,6 @@ def get_general_cpi(session=None) -> pd.Series:
     anchor = base_2012.index[-1] if len(base_2012) else _DEFAULT_ANCHOR
     base_2024 = _fetch_base_2024(session, start=anchor)
     s = _splice(base_2012, base_2024)
-    if s.empty:
-        return pd.Series(dtype='float64', name='INR.INFL')
     s.name = 'INR.INFL'
     lag_days = (pd.Timestamp.today().normalize() - s.index[-1]).days
     if lag_days > _STALE_DAYS:
